@@ -369,6 +369,13 @@ end
 
 force_bound_back(ȳ,∂y,y,beams,idxs,∂beams,::B) where{T,B<:Boundary{T}} = force_bound_back(ȳ,∂y,y,beams,idxs,∂beams)
 
+"""Backpropagate Branch force equilibrium using the physical beam ends."""
+function force_bound_back(ȳ,∂y,y,beams,idxs,∂beams,node::Branch)
+    ∂beams,_ = force_bound_back(ȳ,∂y,y,beams,force_equilibrium_sides(node,idxs),∂beams)
+    dnode = Tangent{typeof(node)}(;mz=-ȳ[1],fx=-ȳ[2],fy=-ȳ[3])
+    ∂beams,dnode
+end
+
 function force_bound_back(ȳ,∂y,y,beams,idxs,∂beams,node::No) where{T,No<:LinearSlider{T}}
     # res[1] = tmp[1]
     # res[2] = tmp[2] * cos(node.ϕ) + tmp[3] * sin(node.ϕ)
@@ -401,6 +408,7 @@ end
 
 """Reconstruct the unprojected weighted nodal force sum."""
 function weighted_force_sum(node::Boundary,beams,y,factors,beamidxs)
+    beamidxs = force_equilibrium_sides(node,beamidxs)
     tmp = .-node[[6,4,5]]
     for beam in beamidxs[1]
         tmp .+= factors[beam] .* scaleforce(beams[beam],y[[1,5,6],2,beam])
@@ -428,6 +436,7 @@ function reduceforceat_weighted_back!(ȳ,∂y,∂factors,y,factors,beamidxs,
                                       ∂beams=CRC.zero_tangent(beams)) where{names,Types,Bo,BT<:NamedTuple{names,Types}}
     tmp = weighted_force_sum(node,beams,y,factors,beamidxs)
     force_ȳ,dnode = force_sum_cotangent(node,ȳ,tmp)
+    beamidxs = force_equilibrium_sides(node,beamidxs)
     for beam in beamidxs[1]
         values = y[[1,5,6],2,beam]
         force,force_back = CRC.rrule(scaleforce,beams[beam],values)
@@ -535,7 +544,8 @@ function CRC.rrule(::typeof(residuals!),residuals::AbstractMatrix,
         for (node,beams) in beamsatnode(adj,nodetpl,beamtpl)
             
             if forcesatnode(nodetpl[node])
-                ∂beams,dnode = force_bound_back(view(ȳ_forces,:,forcenbr),∂y,y,beamtpl,beams,∂beams,nodetpl[node])        
+                ∂beams,dnode = force_bound_back(view(ȳ_forces,:,forcenbr),∂y,y,beamtpl,beams,∂beams,nodetpl[node])
+                ∂nodes += Tangent{NT}(;node => dnode)
                 forcenbr += 1
             end
             if !isempty(beams[2])
@@ -987,10 +997,42 @@ function CRC.rrule(::typeof(admittance_matrix),solfw::AbstractArray{T,N},adj,str
             # Pullback der elementweisen Multiplikation mit d0
             ∂adj[id] += sum(d0 .* transpose(Δd) .* scale)  
         end
-        return NoTangent(),NoTangent(),∂adj,NoTangent(),NoTangent()
-    end 
-    ad,admittance_back
-end 
+        # The transfer matrices' state/geometry derivatives require higher-order ODE sensitivities.
+        NoTangent(),NoTangent(),adjacency_bar,NoTangent(),NoTangent()
+    end
+    system,admittance_back
+end
+
+"""Differentiate constrained compliance at fixed rank and fixed beam states."""
+function CRC.rrule(::typeof(effective_compliance),system::TangentSystem{T},dofs::Pair) where{T<:AbstractFloat}
+    free,load,solution,adjoint = tangent_response(system,dofs)
+    compliance = dot(load,solution)
+    function compliance_back(cotangent)
+        cotangent = CRC.unthunk(cotangent)
+        cotangent isa CRC.AbstractZero && return (NoTangent(),ZeroTangent(),NoTangent())
+        matrix_bar = zeros(T,size(system.matrix))
+        matrix_bar[free,free] .= -cotangent .* (adjoint * transpose(solution))
+        NoTangent(),Tangent{typeof(system)}(;matrix=matrix_bar,node_dofs=NoTangent()),NoTangent()
+    end
+    compliance,compliance_back
+end
+
+"""Differentiate the constrained solve at fixed rank and fixed beam states."""
+function CRC.rrule(::typeof(effective_stiffness),system::TangentSystem{T},dofs::Pair) where{T<:AbstractFloat}
+    free,load,solution,adjoint = tangent_response(system,dofs)
+    check_prescribed_motion(system,dofs)
+    denominator = dot(load,solution) + eps(T)
+    iszero(denominator) && throw(TangentCompatibilityError("regularized compliance has no finite reciprocal"))
+    stiffness = inv(denominator)
+    function stiffness_back(cotangent)
+        cotangent = CRC.unthunk(cotangent)
+        cotangent isa CRC.AbstractZero && return (NoTangent(),ZeroTangent(),NoTangent())
+        matrix_bar = zeros(T,size(system.matrix))
+        matrix_bar[free,free] .= cotangent * stiffness^2 .* (adjoint * transpose(solution))
+        NoTangent(),Tangent{typeof(system)}(;matrix=matrix_bar,node_dofs=NoTangent()),NoTangent()
+    end
+    stiffness,stiffness_back
+end
 
 # Partial adjacency pullback: states, beams and transfer blocks stay fixed.
 function CRC.rrule(::typeof(assemble_tangent_system),sol::AbstractArray{T,3},adj::AbstractMatrix{A},beams,transfers) where {T,A<:Real}
