@@ -46,15 +46,14 @@ end
 
 
 function reduction_func_admittance!(u,data,I,solfw,adj,beams)
-    force_scale = Matrix{eltype(u)}(undef,3,1)
-    length_scale = Matrix{eltype(u)}(undef,1,3)
-    d = Matrix{eltype(u)}(undef,3,3)
-    length_scale[1,:] .= 1
+    d = Matrix{eltype(solfw)}(undef,3,3)
+    scale = Matrix{eltype(solfw)}(undef,3,3)
     for (sol,id,d0,beam) in zip(eachslice(solfw,dims = 3),I,data,beams)
         isapprox(adj[id],0) && continue
-        force_scale[:,1] .= normvector(beam)
-        length_scale[1,2:3] .= beam.l
-        d .= (force_scale .* d0 .* length_scale) .* adj[id] 
+        # @show force_scale = normvector(beam)
+        # @show length_scale = [1 beam.l beam.l]
+        scale .= normvector(beam) .* [1 beam.l beam.l]
+        d .= transpose(scale .* d0) .* adj[id] 
 
         x,y = (sol[3:4,2] .- sol[3:4,1]) .* beam.l
         # 1 = M, 2 = Fx , 3 = Fy
@@ -96,15 +95,97 @@ end
 sigmoid(x) = 1 ./ (1 .+ exp.(-x))
 
 
-function make_prob_func_admittance(sol::EnsembleSolution{T},adj,beams) where{T}
-    (prob,i,repeat) -> begin 
-        u0 = zeros(T,14,3)
-        u0[[2],1] .= one(T) #du/dθ
-        u0[[3],2] .= one(T) #du/dx
-        u0[[4],3] .= one(T) #du/dy
-        u0[end-6:end,:] .= sol
-        remake(prob;u0 = u0,p = SciMLBase.NullParameters(),tspan = (one(T),zero(T)))
+
+
+"""Coupled nodal-displacement and active-beam-force tangent equations.
+
+Rows and columns start with three DOFs per node (angle, x, y), followed by
+three starting-force unknowns per active beam. Exact zero weights remove a
+beam; at that topology change the adjacency derivative is not defined.
+"""
+struct TangentSystem{T,M<:AbstractMatrix{T}}
+    matrix::M
+    node_dofs::Int
+end
+
+"""Collect each beam's end-position VJP in deterministic beam order."""
+function tangent_transfer_data(sol::AbstractArray{T,3},beams) where{T}
+    all(beam -> beam isa Beam,beams) || throw(ArgumentError("tangent system currently supports straight Beam elements only"))
+    function store_transfer!(result,data,indices)
+        for (block,index) in zip(data,indices)
+            result[index] = block
+        end
+        result,false
     end
+    problem = EnsembleProblem(vjpprob;prob_func=make_vjp_func(sol,beams),
+                                output_func=(beam_solution,index)->(Array(beam_solution)[[1,5,6,2,3,4],:,2],false),
+                                reduction=store_transfer!,
+                                u_init=Vector{Matrix{T}}(undef,length(beams)))
+    solve(problem,Tsit5(),EnsembleThreads();
+            save_on=false,save_start=true,save_end=true,
+            reltol=1e-6,abstol=1e-6,trajectories=length(beams)).u
+end
+
+"""Build mixed tangent equations from force and position sensitivities."""
+function assemble_tangent_system(sol::AbstractArray{T,3},adj,beams,transfers) where{T}
+    first(_assemble_tangent_system(sol,adj,beams,transfers,Val(false)))
+end
+
+# Assemble once and optionally cache the weighted blocks needed by the adjacency pullback.
+function _assemble_tangent_system(sol::AbstractArray{T,3},adj,beams,transfers,::Val{C}) where{T,C}
+    n = size(adj,1)
+    size(adj,2) == n || throw(DimensionMismatch("adjacency must be square"))
+    ids = getindices(n)
+    length(ids) == length(beams) == size(sol,3) == length(transfers) || throw(DimensionMismatch("one state and beam per candidate edge are required"))
+    all(index -> isfinite(adj[index]) && zero(T) <= adj[index] <= one(T),ids) || throw(ArgumentError("adjacency weights must be finite and in [0,1]"))
+    active = findall(e -> !iszero(adj[ids[e]]),eachindex(ids))
+    nq = 3n
+    matrix = zeros(T,nq + 3length(active),nq + 3length(active))
+    scalebeam_up = ones(T,1,3)
+    scalebeam_down = ones(T,3,1)
+    norm_v = Matrix{T}(undef,3,1)
+    cache = C ? Vector{NamedTuple{(:id,:endpoint,:startpoint,:forces,:geometric,:force_transfer),Tuple{CartesianIndex{2},UnitRange{Int},UnitRange{Int},UnitRange{Int},Matrix{T},Matrix{T}}}}(undef,length(active)) : nothing
+    for (slot,e) in enumerate(active)
+        i,j = Tuple(ids[e]) # lower-triangle entry: endpoint, startpoint
+        beam,block = beams[e],transfers[e]
+        scalebeam_up[2:3] .= beam.l
+        scalebeam_down[2:3] .= inv(beam.l)
+        norm_v .= normvector(beam)
+        # Convert input-by-output VJP blocks to physical endpoint-by-input maps.
+        compliance = transpose(norm_v .* view(block,1:3,:) .* scalebeam_up)
+        start_transfer = transpose(scalebeam_down .* view(block,4:6,:) .* scalebeam_up)
+        endpoint = 3(i-1)+1:3i
+        startpoint = 3(j-1)+1:3j
+        forces = nq+3(slot-1)+1:nq+3slot
+        matrix[forces,endpoint] .+= I(3)
+        matrix[forces,startpoint] .-= start_transfer
+        matrix[forces,forces] .-= compliance
+        dx,dy = (sol[3:4,2,e] .- sol[3:4,1,e]) .* beam.l
+        _,fx,fy = scaleforce(beam,sol[[1,5,6],1,e])
+        geometric = T[0 -fy fx; 0 0 0; 0 0 0]
+        force_transfer = T[1 dy -dx; 0 1 0; 0 0 1]
+        weight = adj[ids[e]]
+        matrix[startpoint,forces] .-= weight .* I(3)
+        matrix[endpoint,forces] .+= weight .* force_transfer
+        matrix[endpoint,endpoint] .+= weight .* geometric
+        matrix[endpoint,startpoint] .-= weight .* geometric
+        if C
+            cache[slot] = (;id=ids[e],endpoint,startpoint,forces,geometric,force_transfer)
+        end
+    end
+    (TangentSystem(matrix,nq),active),cache
+end
+
+"""
+    mixed_tangent_system(sol, adj, str, beams)
+
+Build the mixed nodal-displacement/beam-force tangent system. This is a
+separate API: the legacy admittance matrix and its pullback are unchanged.
+Currently only straight Beam elements are supported.
+"""
+function mixed_tangent_system(sol::AbstractArray{T,3}, adj, str, beams) where {T}
+    transfers = tangent_transfer_data(sol, str, beams)
+    return first(assemble_tangent_system(sol, adj, beams, transfers))
 end
 
 function admittance_matrix(sol::AbstractArray{T,N},adj,str,beams) where{T,N}
@@ -133,7 +214,8 @@ function reduction_func_admittance_!((u,data_out),data,I,solfw,adj,beams)
     [u,append!(data_out,data)],false
 end 
 # DOFs use the per-node ordering (ϕ, x, y).
-function _compliance_system(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
+# function _compliance_system(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
+function _stiffness_system(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
     Base.require_one_based_indexing(k)
     size(k, 1) == size(k, 2) || throw(DimensionMismatch("k must be square"))
     fixed, loaded = collect(first(dofs)), collect(last(dofs))
@@ -143,23 +225,26 @@ function _compliance_system(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
         allunique(indices) || throw(ArgumentError("DOFs must not contain duplicates"))
     end
     isempty(intersect(fixed, loaded)) || throw(ArgumentError("loaded DOFs must not be fixed"))
-    ids = setdiff(axes(k, 1), fixed)
-    f = zeros(T, length(ids))
-    f[Int[something(i) for i in indexin(loaded, ids)]] .= one(T)
-    return ids, k[ids, ids], f
+    free = setdiff(axes(k, 1), union(fixed, loaded))
+    kff = @view k[free, free]
+    kaa = @view k[loaded, loaded]
+    kaf = @view k[loaded, free]
+    kfa = @view k[free, loaded]
+
+    return kff, kfa, kaa, kaf,loaded,free
 end
 
 """Apply the selected machine-epsilon diagonal regularization to the free block."""
-function _regularized_compliance_system(k::AbstractMatrix{T},dofs::Pair) where {T<:Real}
-    ids,ke,f = _compliance_system(k,dofs)
+function _regularized_stiffness_system(k::AbstractMatrix{T},dofs::Pair) where {T<:Real}
+    ids,ke,f = _stiffness_system(k,dofs)
     ke[I(size(ke,1))] .+= eps(T)
     ids,ke,f
 end
 
 """
-    effective_compliance(k, fixed => loaded)
+    effective_stiffness(k, fixed => loaded)
 
-Return f' * (k[free, free] \\ f), with unit loads at the selected global
+Return k[free, free], with unit loads at the selected global
 DOFs and zero incremental displacement at fixed DOFs. All other free DOFs
 equilibrate without applied incremental loads. The free block is regularized
 by adding `eps(T)` to its diagonal. This is a numerical convention, not proof
@@ -170,9 +255,13 @@ unit moments). Multiple loaded DOFs define a simultaneous unit-load pattern,
 not separate compliances; mixed translation/rotation requires consistent
 physical scaling.
 """
-function effective_compliance(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
-    _, ke, f = _regularized_compliance_system(k, dofs)
-    return dot(f, ke \ f)
+function effective_stiffness(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
+    kff, kfa, kaa, kaf,loaded,free = _stiffness_system(k, dofs)
+    ua = ones(T, length(loaded))
+    uf = -(kff \ (kfa * ua))
+    # Reaktion an den Aktuatorfreiheitsgraden.
+    reaction = kaa * ua + kaf * uf
+    return dot(ua, reaction)
 end
 
 """
@@ -183,24 +272,22 @@ tangent stiffness with the remaining free DOFs relaxed. For several loaded
 DOFs it refers to the generalized displacement conjugate to their load pattern.
 This corrects the historical behavior, which returned compliance.
 """
-function effective_stiffness(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
-    compliance = effective_compliance(k, dofs)
-    denominator = compliance + eps(T)
-    iszero(denominator) && throw(DomainError(denominator, "regularized compliance has no finite reciprocal"))
-    return inv(denominator)
+function effective_compliance(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
+    stiffness = effective_stiffness(k, dofs)
+    return inv(stiffness)
 end
 
-function effective_movement(k::AbstractMatrix{T},u::Pair{AV,AB}) where{T,AV,AB}
-    nomoveidcs = [u[1]...]
-    moveables = [u[2]...]
-    ids = setdiff(axes(k,1),nomoveidcs)    
-    ke = @view k[ids,ids]
-    f = zeros(T,size(k,1))
-    u = zero(f)
-    u[moveables] .= [1]
-    f[ids] .= ke * u[ids]
-    f
-end
+# function effective_movement(k::AbstractMatrix{T},u::Pair{AV,AB}) where{T,AV,AB}
+#     nomoveidcs = [u[1]...]
+#     moveables = [u[2]...]
+#     ids = setdiff(axes(k,1),nomoveidcs)    
+#     ke = @view k[ids,ids]
+#     f = zeros(T,size(k,1))
+#     u = zero(f)
+#     u[moveables] .= [1]
+#     f[ids] .= ke * u[ids]
+#     f
+# end
 
 function check_structure(beams,nodes,adj)
     cbeams = reduce(+,1:size(adj,1)-1)
@@ -217,7 +304,7 @@ end
 # (str::GroundStructure)(x::AbstractMatrix,beams::NamedTuple,nodes::NamedTuple,adj,plt::Bool = false) = str(x,beams,nodes,adj,plt)
 
 function (str::GroundStructure)(residuals::T,values::T,beams::NamedTuple,nodes::NamedTuple,adj::AbstractMatrix) where{T<:AbstractMatrix} #new loss
-    sols,bn_ = str(values,beams,nodes,adj)
+    sols,beams,nodes = str(values,beams,nodes,adj)
     # sols_ = toArray(sols)
     residuals!(residuals,adj,sols,beams,nodes)
 end 
@@ -232,16 +319,13 @@ end
 function reduceposat_weighted!(res,node::Boundary,beams::NamedTuple,
                                y::AbstractArray{T,3},factors,beamnbrs) where{T}
     for (column,beam) in enumerate(beamnbrs)
-        res[:,column] .= factors[beam] .* (
-            [node.ϕ,node.x,node.y] .-
-            scalepos(beams[beam],y[2:4,2,beam],Val(2)))
+        res[:,column] .= factors[beam] .* ([node.ϕ,node.x,node.y] .- scalepos(beams[beam],y[2:4,2,beam],Val(2)))
     end
     nothing
 end
 
 """Write force equilibrium residuals scaled by relaxed edge weights."""
-function reduceforceat_weighted!(res,node::Boundary,beams::NamedTuple,
-                                 y::AbstractArray{T,3},factors,beamidxs) where{T}
+function reduceforceat_weighted!(res,node::Boundary,beams::NamedTuple,y::AbstractArray{T,3},factors,beamidxs) where{T}
     res .= .-node[[6,4,5]]
     for beam in beamidxs[1]
         res .+= factors[beam] .* scaleforce(beams[beam],y[[1,5,6],2,beam])
@@ -252,8 +336,7 @@ function reduceforceat_weighted!(res,node::Boundary,beams::NamedTuple,
     nothing
 end
 
-function reduceforceat_weighted!(res,node::LinearSlider,beams::NamedTuple,
-                                 y::AbstractArray{T,3},factors,beamidxs) where{T}
+function reduceforceat_weighted!(res,node::LinearSlider,beams::NamedTuple,y::AbstractArray{T,3},factors,beamidxs) where{T}
     tmp = copy(node[[6,4,5]])
     for beam in beamidxs[1]
         tmp .+= factors[beam] .* scaleforce(beams[beam],y[[1,5,6],2,beam])
@@ -274,14 +357,11 @@ Compute force and position residuals. With `dfac=false` (the default), retain th
 existing unweighted residual path used by method 2. With `dfac=true`, scale each
 beam contribution by its relaxed adjacency value and enable its pullback.
 """
-function residuals!(residuals::Matrix,adj::AbstractMatrix,y::AbstractArray,
-                    beamstpl,nodestpl;dfac::Bool=false)
+function residuals!(residuals::Matrix,adj::AbstractMatrix,y::AbstractArray,beamstpl,nodestpl;dfac::Bool=false)
     residuals!(residuals,adj,y,beamstpl,nodestpl,Val(dfac))
 end
 
-function residuals!(residuals::Matrix,adj::AbstractMatrix{TA},
-                    y::AbstractArray{T,N},beamstpl,nodestpl,
-                    ::Val{false}) where{T,TA,N}
+function residuals!(residuals::Matrix,adj::AbstractMatrix{TA},y::AbstractArray{T,N},beamstpl,nodestpl,::Val{false}) where{T,TA,N}
     branches = count(x->!isa(x,Clamp),nodestpl)
     residuals_forces = @view residuals[:,1:branches]
     residuals_positions = @view residuals[:,branches+1:end]
@@ -298,12 +378,9 @@ function residuals!(residuals::Matrix,adj::AbstractMatrix{TA},
     residuals
 end
 
-function residuals!(residuals::Matrix,adj::AbstractMatrix{TA},
-                    y::AbstractArray{T,N},beamstpl,nodestpl,
-                    ::Val{true}) where{T,TA,N}
+function residuals!(residuals::Matrix,adj::AbstractMatrix{TA},y::AbstractArray{T,N},beamstpl,nodestpl,::Val{true}) where{T,TA,N}
     ids = getindices(size(adj,1))
-    length(beamstpl) == length(ids) || throw(ArgumentError(
-        "dfac=true requires one candidate beam for every lower-triangular adjacency entry"))
+    length(beamstpl) == length(ids) || throw(ArgumentError("dfac=true requires one candidate beam for every lower-triangular adjacency entry"))
     factors = adjacency_factors(adj)
     branches = count(x->!isa(x,Clamp),nodestpl)
     residuals_forces = @view residuals[:,1:branches]

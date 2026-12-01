@@ -975,62 +975,78 @@ function CRC.rrule(::typeof(admittance_matrix),solfw::AbstractArray{T,N},adj,str
             j_ = 3 * (id[2]-1)+1:3*id[2]
             x,y = (sol[3:4,2] .- sol[3:4,1]) .* beam.l
 
-            Δd .=  -(view(ȳ,j_,i_)' + view(ȳ,i_,j_))
+            Δd .=  -(view(ȳ,j_,i_)' + view(ȳ,i_,j_)) 
 
+            scale = normvector(beam) .* [one(T) beam.l beam.l]#
             # Pullback der Transformationen von d
-            fΔd = copy(Δd[1, :])
-            Δd[1, :] .*= -1
+            fΔd =  copy(Δd[1, :]) 
+            Δd[1, :] .*= -one(T)
             Δd[2, :] .-= y .* fΔd
             Δd[3,:]  .-= x .* fΔd
             Δd .+= (view(ȳ,i_,i_) + view(ȳ,j_,j_))
-            kraftskalierung = normvector(beam)
-            laengenskalierung = [one(T)  beam.l beam.l]  
             # Pullback der elementweisen Multiplikation mit d0
-            ∂adj[id] += sum(d0 .* kraftskalierung .* laengenskalierung .* Δd)
+            ∂adj[id] += sum(d0 .* transpose(Δd) .* scale)  
         end
         return NoTangent(),NoTangent(),∂adj,NoTangent(),NoTangent()
     end 
     ad,admittance_back
 end 
 
-function CRC.rrule(::typeof(effective_compliance),k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
-    ids, ke, f = _regularized_compliance_system(k, dofs)
-    displacement = ke \ f
-    compliance = dot(f, displacement)
-    project_k = CRC.ProjectTo(k)
+# Partial adjacency pullback: states, beams and transfer blocks stay fixed.
+function CRC.rrule(::typeof(assemble_tangent_system),sol::AbstractArray{T,3},adj::AbstractMatrix{A},beams,transfers) where {T,A<:Real}
+    result,cache = _assemble_tangent_system(sol,adj,beams,transfers,Val(true))
+    project_adj = CRC.ProjectTo(adj)
 
-    function compliance_pullback(cotangent)
+    function assemble_pullback(cotangent)
         dc = CRC.unthunk(cotangent)
-        dc isa CRC.AbstractZero && return (CRC.NoTangent(), CRC.ZeroTangent(), CRC.NoTangent())
-        # A separate transpose solve is essential for nonsymmetric matrices.
-        adjoint_displacement = transpose(ke) \ f
-        dk = zeros(eltype(displacement), size(k))
-        dk[ids, ids] .= -dc .* (adjoint_displacement * transpose(displacement))
-        return CRC.NoTangent(), project_k(dk), CRC.NoTangent()
+        dc isa CRC.AbstractZero && return (CRC.NoTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent())
+        dsystem = CRC.unthunk(first(dc))
+        dsystem isa CRC.AbstractZero && return (CRC.NoTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent())
+        dmatrix = CRC.unthunk(dsystem.matrix)
+        dmatrix isa CRC.AbstractZero && return (CRC.NoTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent())
+
+        dadj = zeros(promote_type(A,eltype(dmatrix)),size(adj))
+        for item in cache
+            (;id,endpoint,startpoint,forces,geometric,force_transfer) = item
+            dadj[id] = -sum(diag(view(dmatrix,startpoint,forces))) + sum(view(dmatrix,endpoint,forces) .* force_transfer) + sum(view(dmatrix,endpoint,endpoint) .* geometric) - sum(view(dmatrix,endpoint,startpoint) .* geometric)
+        end
+        return CRC.NoTangent(),CRC.ZeroTangent(),project_adj(dadj),CRC.ZeroTangent(),CRC.ZeroTangent()
     end
-    return compliance, compliance_pullback
+    return result,assemble_pullback
 end
 
 function CRC.rrule(::typeof(effective_stiffness),k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
-    compliance, compliance_back = CRC.rrule(effective_compliance, k, dofs)
-    denominator = compliance + eps(T)
-    iszero(denominator) && throw(DomainError(denominator, "regularized compliance has no finite reciprocal"))
-    stiffness = inv(denominator)
+    kff, kfa, kaa, kaf, loaded, free = _stiffness_system(k, dofs)
+
+    ua = ones(T, length(loaded))
+    uf = -(kff \ (kfa * ua))
+    reaction = kaa * ua + kaf * uf
+    project_k = CRC.ProjectTo(k)
+
     function stiffness_pullback(cotangent)
-        ds = CRC.unthunk(cotangent)
-        ds isa CRC.AbstractZero &&
+        dc = CRC.unthunk(cotangent)
+        dc isa CRC.AbstractZero &&
             return (CRC.NoTangent(), CRC.ZeroTangent(), CRC.NoTangent())
-        return compliance_back(-ds * stiffness^2)
+
+        # Rückführung durch die Aktuatorreaktion und freie Gleichgewichtslösung.
+        v = dc .* ua
+        λ = transpose(kff) \ (transpose(kaf) * v)
+
+        dk = zeros(T, size(k))
+        dk[loaded, loaded] .=  v * transpose(ua)
+        dk[loaded, free]   .=  v * transpose(uf)
+        dk[free, loaded]   .= -λ * transpose(ua)
+        dk[free, free]     .= -λ * transpose(uf)
+
+        return CRC.NoTangent(), project_k(dk), CRC.NoTangent()
     end
-    return stiffness, stiffness_pullback
+
+    return dot(ua, reaction), stiffness_pullback
 end
 
 function CRC.rrule(::typeof(changenode),bn,nodes,nt)
     bn_out = changenode(bn,nodes,nt)
-    # @show bn
-    # @show bn_out
     function changenodeback(ȳ)
-        # @show ȳ
         return CRC.NoTangent(), ȳ, CRC.NoTangent(), CRC.NoTangent()
     end 
     return bn_out,changenodeback

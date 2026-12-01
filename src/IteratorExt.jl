@@ -8,14 +8,14 @@ struct IterateThrough
 end
 iteratethrough(sz::Int) = IterateThrough(sz)
 
-Base.eltype(::Type{IterateThrough}) = Int
+Base.eltype(::Type{IterateThrough}) = Tuple{Int,Int}
 Base.length(r::IterateThrough) = r.size * (r.size - 1) ÷ 2
 Base.size(r::IterateThrough) = (length(r),)
 IteratorSize(r::Type{IterateThrough}) = length(r)
 IteratorEltype(::Type{IterateThrough}) = IteratorEltype(Int)
-
 function Base.iterate(r::IterateThrough,state::NTuple{2,Int} = (1,1))
-    all(state .>= r.size -1) && return nothing
+    r.size <= 1 && return nothing
+    state == (r.size, r.size - 1) && return nothing
     if state[1] == r.size
         state = (state[2] + 2, state[2] + 1)
     else

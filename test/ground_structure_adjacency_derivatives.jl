@@ -69,3 +69,15 @@ end
         factors))
     @test disabled ≈ zeros(3) atol=1e-12
 end
+
+adj = adjacency_matrix([0.25,0.55,0.8])
+beams,nodes,states = adjacency_residual_fixture()
+gs = BS.GroundStructure()
+states,beams,nodes_ = gs(zeros(Float64,3,5),beams,nodes,adj)
+
+transfers = BS.tangent_transfer_data(states,beams)
+ts,active = BS.assemble_tangent_system(states,adj,beams,transfers)
+
+ts.matrix
+
+BS.effective_stiffness(ts.matrix,collect(1:12)=>[18])
