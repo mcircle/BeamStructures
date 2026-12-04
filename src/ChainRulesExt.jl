@@ -362,25 +362,26 @@ function forcesbackatstart!(∂y,∂beams::CRC.AbstractTangent,ȳ,y,beams::Name
 end
 
 function force_bound_back(ȳ,∂y,y,beams,idxs,∂beams::Tangent{BT} = CRC.zero_tangent(beams)) where{BT}
-    ∂beams = forcesbackatend!(∂y,∂beams,ȳ,y,beams,idxs[1])
-    ∂beams = forcesbackatstart!(∂y,∂beams,ȳ,y,beams,idxs[2])
+    ∂beams = forcesbackatend!(∂y,∂beams,ȳ,y,beams,idxs[2])
+    ∂beams = forcesbackatstart!(∂y,∂beams,ȳ,y,beams,idxs[1])
     return ∂beams, ZeroTangent()
 end 
 
 force_bound_back(ȳ,∂y,y,beams,idxs,∂beams,::B) where{T,B<:Boundary{T}} = force_bound_back(ȳ,∂y,y,beams,idxs,∂beams)
 
+# External Branch forces enter the unweighted nodal balance with a minus sign.
+function force_bound_back(ȳ,∂y,y,beams,idxs,∂beams,node::Branch)
+    ∂beams,_ = force_bound_back(ȳ,∂y,y,beams,idxs,∂beams)
+    _,dnode = force_sum_cotangent(node,ȳ,nothing)
+    ∂beams,dnode
+end
+
+# Pull back the unprojected slider force sum before its angular projection.
 function force_bound_back(ȳ,∂y,y,beams,idxs,∂beams,node::No) where{T,No<:LinearSlider{T}}
-    # res[1] = tmp[1]
-    # res[2] = tmp[2] * cos(node.ϕ) + tmp[3] * sin(node.ϕ)
-    # res[3] = atan(tmp[3],tmp[2]) - node.ϕ - π / 2f0
-    s,c = sincos(node.ϕ)
-    teiler = y[2]^2 + y[3]^2
-    tmp = @SVector [ȳ[1],
-                    ȳ[2,:] * c - y[3] / teiler * ȳ[2],
-                    ȳ[3,:] * s + y[2] / teiler * ȳ[3]]
-    ∂beams = force_bound_back(tmp,∂y,y,beams,idxs,∂beams)
-    δnodes = CRC.Tangent{No}(ϕ = -y[2] *  s * ȳ[2] + y[3,:] * c * ȳ[3])
-    return ∂beams, δnodes
+    tmp = weighted_force_sum(node,beams,y,ones(eltype(y),length(beams)),idxs)
+    force_ȳ,dnode = force_sum_cotangent(node,ȳ,tmp)
+    ∂beams,_ = force_bound_back(force_ȳ,∂y,y,beams,idxs,∂beams)
+    return ∂beams,dnode
 end
 
 """Map a force-residual cotangent to the unprojected nodal force sum."""
@@ -395,48 +396,31 @@ function force_sum_cotangent(node::LinearSlider,ȳ,tmp)
         ȳ[2] * sine + ȳ[3] * tmp[2] / denominator,
     ]
     dnode = Tangent{typeof(node)}(;
-        ϕ=ȳ[2] * (-tmp[2] * sine + tmp[3] * cosine) - ȳ[3])
+        ϕ=ȳ[2] * (-tmp[2] * sine + tmp[3] * cosine) - ȳ[3],
+        mz=tmp̄[1], fx=tmp̄[2], fy=tmp̄[3])
     tmp̄,dnode
 end
 
-"""Reconstruct the unprojected weighted nodal force sum."""
+# Reconstruct the unprojected force sum: slider projection needs the raw vector.
+initial_weighted_force(node::Boundary) = .-node[[6,4,5]]
+initial_weighted_force(node::LinearSlider) = copy(node[[6,4,5]])
+
 function weighted_force_sum(node::Boundary,beams,y,factors,beamidxs)
-    tmp = .-node[[6,4,5]]
+    tmp = initial_weighted_force(node)
     for beam in beamidxs[1]
-        tmp .+= factors[beam] .* scaleforce(beams[beam],y[[1,5,6],2,beam])
+        tmp .-= factors[beam] .* scaleforce(beams[beam],y[[1,5,6],1,beam])
     end
     for beam in beamidxs[2]
-        tmp .-= factors[beam] .* scaleforce(beams[beam],y[[1,5,6],1,beam])
+        tmp .+= factors[beam] .* scaleforce(beams[beam],y[[1,5,6],2,beam])
     end
     tmp
 end
-
-function weighted_force_sum(node::LinearSlider,beams,y,factors,beamidxs)
-    tmp = copy(node[[6,4,5]])
-    for beam in beamidxs[1]
-        tmp .+= factors[beam] .* scaleforce(beams[beam],y[[1,5,6],2,beam])
-    end
-    for beam in beamidxs[2]
-        tmp .-= factors[beam] .* scaleforce(beams[beam],y[[1,5,6],1,beam])
-    end
-    tmp
-end
-
 """Accumulate the weighted force-residual pullback for one node."""
-function reduceforceat_weighted_back!(ȳ,∂y,∂factors,y,factors,beamidxs,
-                                      node::Bo,beams::BT,
+function reduceforceat_weighted_back!(ȳ,∂y,∂factors,y,factors,beamidxs,node::Bo,beams::BT,
                                       ∂beams=CRC.zero_tangent(beams)) where{names,Types,Bo,BT<:NamedTuple{names,Types}}
     tmp = weighted_force_sum(node,beams,y,factors,beamidxs)
     force_ȳ,dnode = force_sum_cotangent(node,ȳ,tmp)
     for beam in beamidxs[1]
-        values = y[[1,5,6],2,beam]
-        force,force_back = CRC.rrule(scaleforce,beams[beam],values)
-        ∂factors[beam] += dot(force_ȳ,force)
-        _,dbeam,dy = force_back(factors[beam] .* force_ȳ)
-        ∂beams += Tangent{BT}(;names[beam] => dbeam)
-        ∂y[[1,5,6],2,beam] .+= dy
-    end
-    for beam in beamidxs[2]
         values = y[[1,5,6],1,beam]
         force,force_back = CRC.rrule(scaleforce,beams[beam],values)
         ∂factors[beam] -= dot(force_ȳ,force)
@@ -444,10 +428,16 @@ function reduceforceat_weighted_back!(ȳ,∂y,∂factors,y,factors,beamidxs,
         ∂beams += Tangent{BT}(;names[beam] => dbeam)
         ∂y[[1,5,6],1,beam] .+= dy
     end
+    for beam in beamidxs[2]
+        values = y[[1,5,6],2,beam]
+        force,force_back = CRC.rrule(scaleforce,beams[beam],values)
+        ∂factors[beam] += dot(force_ȳ,force)
+        _,dbeam,dy = force_back(factors[beam] .* force_ȳ)
+        ∂beams += Tangent{BT}(;names[beam] => dbeam)
+        ∂y[[1,5,6],2,beam] .+= dy
+    end
     ∂beams,dnode
 end
-
-
 
 @non_differentiable reduceforceat(n::Clamp,beams,y,idxs) 
 
@@ -535,7 +525,8 @@ function CRC.rrule(::typeof(residuals!),residuals::AbstractMatrix,
         for (node,beams) in beamsatnode(adj,nodetpl,beamtpl)
             
             if forcesatnode(nodetpl[node])
-                ∂beams,dnode = force_bound_back(view(ȳ_forces,:,forcenbr),∂y,y,beamtpl,beams,∂beams,nodetpl[node])        
+                ∂beams,dnode = force_bound_back(view(ȳ_forces,:,forcenbr),∂y,y,beamtpl,beams,∂beams,nodetpl[node])
+                ∂nodes += Tangent{NT}(;node => dnode)
                 forcenbr += 1
             end
             if !isempty(beams[2])
@@ -759,6 +750,15 @@ function initialize_u0_vjp(solforwardatend::AbstractArray{T,N},beam::Beam) where
     return u0,SciMLBase.NullParameters()
 end 
 
+function initialize_u0_vjp(solforwardatend::AbstractArray{T,N},beam::Beam,::Val{true}) where{T,N}
+    u0 = zeros(T,14,6)
+    for i in 1:6
+        @inbounds u0[i,i] = one(T)
+        @inbounds u0[8:14,i] .= solforwardatend # sol at end of beam to diff backwards 
+    end
+    return u0,SciMLBase.NullParameters()
+end 
+
 function initialize_u0_vjp(x::AbstractVector{T},solforward::AbstractArray{T,N},beam::CurvedBeam{T}) where{T,N}
     u0 = Vector{T}(undef,13 + length(beam.κ0))
     fill!(u0,zero(T))
@@ -776,6 +776,23 @@ function make_vjp_func(∂sol,solforward::Array{T,3},beams::BT) where{BT,T}
     end
     
 end
+
+function make_vjp_func(∂sol,solforward::Array{T,3},beams::BT,v::Val{true}) where{BT,T}
+    (prob,ctx) -> begin
+        u0,p = initialize_u0_vjp(view(solforward,:,2,ctx.sim_id),beams[ctx.sim_id],v)
+        remake(prob;u0 = u0,p = p)
+    end
+    
+end
+
+# Build six independent endpoint VJPs for every beam.
+function make_vjp_func(solforward::Array{T,3},beams::BT,v::Val{true}) where{BT,T}
+    (prob,ctx) -> begin
+        u0,p = initialize_u0_vjp(view(solforward,:,2,ctx.sim_id),beams[ctx.sim_id],v)
+        remake(prob;u0 = u0,p = p)
+    end
+end
+
 
 function make_vjp_func(solforward::Array{T,3},beams::BT) where{BT,T}
     (prob,ctx) -> begin
@@ -992,6 +1009,88 @@ function CRC.rrule(::typeof(admittance_matrix),solfw::AbstractArray{T,N},adj,str
     ad,admittance_back
 end 
 
+function CRC.rrule(::typeof(admittance_matrix_all),solfw::AbstractArray{T,N},adj::AbstractMatrix{A},str,beams) where{T,N,A<:Real}
+    
+    idxs =getindices(size(adj,1))
+    lensol = length(beams)
+    prob_func = make_vjp_func(solfw,beams,Val(true))
+    #dadj Gradient der Steifigkeitsmatrix berechnen  
+    # Keep every selected VJP block at its original edge index for the pullback.
+    function cache_reduction!(result,data,indices)
+        reduction_func_admittance!(result[1],data,idxs[indices],solfw,adj,beams)
+        for (index,block) in zip(indices,data)
+            result[2][index] = block
+        end
+        result,false
+    end
+    ensprob2  =  EnsembleProblem(vjpprob;prob_func = prob_func,
+                                output_func = (bsol,i) ->  (Array(bsol)[[1,5,6],2:4,2] ,false),
+                                reduction = cache_reduction!,
+                                u_init = [zeros(eltype(adj),3 .* size(adj)...),Vector{Matrix{T}}(undef,lensol)]
+                                )
+    sol = solve(ensprob2,str.Solver,
+                EnsembleThreads(),
+                reltol = 1e-6,abstol = 1e-6,
+                save_on = false,save_start=true,save_end = true,
+                trajectories = lensol
+                )
+    
+    ad,d_out = sol.u
+    project_adj = CRC.ProjectTo(adj)
+    function admittance_back(ȳt)
+        ȳ = CRC.unthunk(ȳt)
+        ȳ isa CRC.AbstractZero && return (CRC.NoTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.NoTangent(),CRC.ZeroTangent())
+        
+        P = promote_type(T,A,eltype(ȳ))
+        ∂adj = zeros(P,size(adj))
+        Δd = Matrix{P}(undef,3,3)
+        for (id,beam,d0,sol) in zip(idxs,beams,d_out,eachslice(solfw,dims = 3))
+            i_ = 3 * (id[1]-1)+1:3*id[1] 
+            j_ = 3 * (id[2]-1)+1:3*id[2]
+            x,y = (sol[3:4,2] .- sol[3:4,1]) .* beam.l
+
+            Δd .=  -(view(ȳ,j_,i_)' + view(ȳ,i_,j_)) 
+
+            scale = normvector(beam) .* [one(T) beam.l beam.l]#
+            # Pullback der Transformationen von d
+            fΔd =  copy(Δd[1, :]) 
+            Δd[1, :] .*= -one(T)
+            Δd[2, :] .-= y .* fΔd
+            Δd[3,:]  .-= x .* fΔd
+            Δd .+= (view(ȳ,i_,i_) + view(ȳ,j_,j_))
+            # Pullback der elementweisen Multiplikation mit d0
+            ∂adj[id] += sum(d0 .* transpose(Δd) .* scale)  
+        end
+        return CRC.NoTangent(),CRC.ZeroTangent(),project_adj(∂adj),CRC.NoTangent(),CRC.ZeroTangent()
+    end 
+    ad,admittance_back
+end 
+
+# Partial adjacency pullback: states, beams and transfer blocks stay fixed.
+function CRC.rrule(::typeof(assemble_tangent_system_full),sol::AbstractArray{T,3},adj::AbstractMatrix{A},beams,transfers) where {T,A<:Real}
+    result,cache = _assemble_tangent_system_full(sol,adj,beams,transfers,Val(true))
+    project_adj = CRC.ProjectTo(adj)
+
+    function full_assembly_pullback(cotangent)
+        dc = CRC.unthunk(cotangent)
+        dc isa CRC.AbstractZero && return (CRC.NoTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent())
+        dsystem = CRC.unthunk(first(dc))
+        dsystem isa CRC.AbstractZero && return (CRC.NoTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent())
+        dmatrix = CRC.unthunk(dsystem.matrix)
+        dmatrix isa CRC.AbstractZero && return (CRC.NoTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent())
+
+        dadj = zeros(promote_type(A,eltype(dmatrix)),size(adj))
+        for item in cache
+            (;id,endpoint,startpoint,forces,force_force,force_start) = item
+            dadj[id] = -sum(diag(view(dmatrix,startpoint,forces))) +
+                       sum(view(dmatrix,endpoint,forces) .* force_force) +
+                       sum(view(dmatrix,endpoint,startpoint) .* force_start)
+        end
+        return CRC.NoTangent(),CRC.ZeroTangent(),project_adj(dadj),CRC.ZeroTangent(),CRC.ZeroTangent()
+    end
+    result,full_assembly_pullback
+end
+
 # Partial adjacency pullback: states, beams and transfer blocks stay fixed.
 function CRC.rrule(::typeof(assemble_tangent_system),sol::AbstractArray{T,3},adj::AbstractMatrix{A},beams,transfers) where {T,A<:Real}
     result,cache = _assemble_tangent_system(sol,adj,beams,transfers,Val(true))
@@ -1013,6 +1112,77 @@ function CRC.rrule(::typeof(assemble_tangent_system),sol::AbstractArray{T,3},adj
         return CRC.NoTangent(),CRC.ZeroTangent(),project_adj(dadj),CRC.ZeroTangent(),CRC.ZeroTangent()
     end
     return result,assemble_pullback
+end
+
+# Evaluate a zero edge's one-sided stiffness derivative using its full transfer.
+function _inactive_full_mixed_weight_gradient(beam,block,index,primal,adjoint)
+    i,j = Tuple(index)
+    endpoint = 3(i-1)+1:3i
+    startpoint = 3(j-1)+1:3j
+    maps = physical_transfer_maps(beam,block)
+    compliance = maps.position_force
+    displacement = primal[endpoint] - maps.position_start*primal[startpoint]
+    dualforce = -adjoint[startpoint] + transpose(maps.force_force)*adjoint[endpoint]
+    decomposition = svd(compliance;full=true)
+    singular = decomposition.S
+    T = eltype(compliance)
+    cutoff = maximum(singular;init=zero(T))*max(size(compliance)...)*eps(T)
+    r = count(>(cutoff),singular)
+    p = r == 0 ? zeros(T,3) : decomposition.V[:,1:r] * ((transpose(decomposition.U[:,1:r])*displacement) ./ singular[1:r])
+    tol = sqrt(eps(T))
+    norm(compliance*p-displacement) <= tol*max(one(T),norm(displacement)) || throw(ArgumentError("inactive beam cannot satisfy incremental compatibility; right adjacency derivative is not available"))
+    nullspace = decomposition.V[:,r+1:end]
+    norm(transpose(nullspace)*dualforce) <= tol*max(one(T),norm(dualforce)) || throw(ArgumentError("inactive beam force is nonunique in the selected response; right adjacency derivative is not available"))
+    dot(dualforce,p) + dot(adjoint[endpoint],maps.force_start*primal[startpoint])
+end
+
+# The full-transfer scalar rule holds states and transfer blocks fixed.
+function CRC.rrule(::typeof(mixed_tangent_stiffness_full),sol::Array{T,3},adj::AbstractMatrix{A},beams,dofs::Pair) where{T<:AbstractFloat,A<:Real}
+    _mixed_stiffness_full_rrule(sol,adj,beams,dofs,nothing)
+end
+
+function CRC.rrule(::typeof(mixed_tangent_stiffness_full),sol::Array{T,3},adj::AbstractMatrix{A},beams,dofs::Pair,transfers) where{T<:AbstractFloat,A<:Real}
+    value,back = _mixed_stiffness_full_rrule(sol,adj,beams,dofs,transfers)
+    value, cotangent -> (back(cotangent)..., CRC.ZeroTangent())
+end
+
+function _mixed_stiffness_full_rrule(sol::Array{T,3},adj::AbstractMatrix,beams,dofs::Pair,transfers) where{T<:AbstractFloat}
+    value,(system,blocks,ids,active,factor,uf) = isnothing(transfers) ?
+        _mixed_tangent_stiffness_full_data(sol,adj,beams,dofs) :
+        _mixed_tangent_stiffness_full_data(sol,adj,beams,dofs,transfers)
+    _,assembly_back = CRC.rrule(assemble_tangent_system_full,sol,adj,beams,blocks)
+    project_adj = CRC.ProjectTo(adj)
+    function full_stiffness_pullback(cotangent)
+        dc = CRC.unthunk(cotangent)
+        (dc isa CRC.AbstractZero || iszero(dc)) && return (CRC.NoTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.NoTangent())
+        _,_,_,kaf,loaded,free = _stiffness_system(system.matrix,dofs)
+        ua = ones(T,length(loaded))
+        v = dc .* ua
+        lambda = _balanced_mixed_solve(factor,transpose(kaf)*v;transposed=true)
+        matrix_bar = zeros(promote_type(T,typeof(dc)),size(system.matrix))
+        matrix_bar[loaded,loaded] .= v*transpose(ua)
+        matrix_bar[loaded,free] .= v*transpose(uf)
+        matrix_bar[free,loaded] .= -lambda*transpose(ua)
+        matrix_bar[free,free] .= -lambda*transpose(uf)
+        system_bar = CRC.Tangent{typeof(system)}(;matrix=matrix_bar,node_dofs=CRC.NoTangent())
+        _,_,adj_bar,_,_ = assembly_back((system_bar,CRC.NoTangent()))
+        dadj = copy(adj_bar)
+        inactive = setdiff(eachindex(ids),active)
+        if !isempty(inactive)
+            primal = zeros(T,size(system.matrix,1));primal[loaded] .= ua;primal[free] .= uf
+            adjoint = zeros(promote_type(T,typeof(dc)),size(system.matrix,1))
+            adjoint[loaded] .= v;adjoint[free] .= -lambda
+            missing_ids = [e for e in inactive if isnothing(blocks[e])]
+            missing = isempty(missing_ids) ? () : tangent_transfer_data(sol[:,:,missing_ids],Tuple(beams[e] for e in missing_ids))
+            for e in inactive
+                slot = findfirst(==(e),missing_ids)
+                block = isnothing(slot) ? blocks[e] : missing[slot]
+                dadj[ids[e]] = _inactive_full_mixed_weight_gradient(beams[e],block,ids[e],primal,adjoint)
+            end
+        end
+        return CRC.NoTangent(),CRC.ZeroTangent(),project_adj(dadj),CRC.ZeroTangent(),CRC.NoTangent()
+    end
+    value,full_stiffness_pullback
 end
 
 function CRC.rrule(::typeof(effective_stiffness),k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
@@ -1042,6 +1212,89 @@ function CRC.rrule(::typeof(effective_stiffness),k::AbstractMatrix{T}, dofs::Pai
     end
 
     return dot(ua, reaction), stiffness_pullback
+end
+
+# Find an inactive beam's force increment and test whether its scalar contribution is unique.
+function _inactive_mixed_weight_gradient(sol,beam,block,index,primal,adjoint)
+    i,j = Tuple(index)
+    endpoint = 3(i-1)+1:3i
+    startpoint = 3(j-1)+1:3j
+    T = eltype(sol)
+    up = reshape(T[1,beam.l,beam.l],1,3)
+    down = reshape(T[1,inv(beam.l),inv(beam.l)],3,1)
+    norms = reshape(collect(normvector(beam)),3,1)
+    position_block = position_transfer_block(block)
+    compliance = Matrix(transpose(norms .* view(position_block,1:3,:) .* up))
+    transfer = transpose(down .* view(position_block,4:6,:) .* up)
+    dx,dy = (sol[3:4,2] .- sol[3:4,1]) .* beam.l
+    _,fx,fy = scaleforce(beam,sol[[1,5,6],1])
+    geometric = T[0 -fy fx; 0 0 0; 0 0 0]
+    force_transfer = T[1 dy -dx; 0 1 0; 0 0 1]
+    displacement = primal[endpoint] - transfer * primal[startpoint]
+    dualforce = -adjoint[startpoint] + transpose(force_transfer)*adjoint[endpoint]
+
+    # A singular local compliance can be used only when both the imposed
+    # increment and the scalar response are independent of its nullspace.
+    decomposition = svd(compliance;full=true)
+    singular = decomposition.S
+    cutoff = maximum(singular;init=zero(T))*max(size(compliance)...)*eps(T)
+    r = count(>(cutoff),singular)
+    p = r == 0 ? zeros(T,3) : decomposition.V[:,1:r] * ((transpose(decomposition.U[:,1:r])*displacement) ./ singular[1:r])
+    tol = sqrt(eps(T))
+    norm(compliance*p-displacement) <= tol*max(one(T),norm(displacement)) || throw(ArgumentError("inactive beam cannot satisfy incremental compatibility; right adjacency derivative is not available"))
+    nullspace = decomposition.V[:,r+1:end]
+    norm(transpose(nullspace)*dualforce) <= tol*max(one(T),norm(dualforce)) || throw(ArgumentError("inactive beam force is nonunique in the selected response; right adjacency derivative is not available"))
+    dot(dualforce,p) + dot(adjoint[endpoint],geometric*(primal[endpoint]-primal[startpoint]))
+end
+
+# Right derivative of the scalar mixed stiffness: inactive transfer solves are deferred to pullback.
+function CRC.rrule(::typeof(mixed_tangent_stiffness),sol::Array{T,3},adj::AbstractMatrix{A},beams,dofs::Pair) where{T<:AbstractFloat,A<:Real}
+    _mixed_stiffness_rrule(sol,adj,beams,dofs,nothing)
+end
+
+# Precomputed transfers are held fixed, as are states and geometry in the original rule.
+function CRC.rrule(::typeof(mixed_tangent_stiffness),sol::Array{T,3},adj::AbstractMatrix{A},beams,dofs::Pair,transfers) where{T<:AbstractFloat,A<:Real}
+    value,back = _mixed_stiffness_rrule(sol,adj,beams,dofs,transfers)
+    value, cotangent -> (back(cotangent)..., CRC.ZeroTangent())
+end
+
+function _mixed_stiffness_rrule(sol::Array{T,3},adj::AbstractMatrix,beams,dofs::Pair,transfers) where{T<:AbstractFloat}
+    value,(system,blocks,ids,active,factor,uf) = isnothing(transfers) ?
+        _mixed_tangent_stiffness_data(sol,adj,beams,dofs) :
+        _mixed_tangent_stiffness_data(sol,adj,beams,dofs,transfers)
+    _,assembly_back = CRC.rrule(assemble_tangent_system,sol,adj,beams,blocks)
+    project_adj = CRC.ProjectTo(adj)
+    function mixed_stiffness_pullback(cotangent)
+        dc = CRC.unthunk(cotangent)
+        (dc isa CRC.AbstractZero || iszero(dc)) && return (CRC.NoTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.NoTangent())
+        _,_,_,kaf,loaded,free = _stiffness_system(system.matrix,dofs)
+        ua = ones(T,length(loaded))
+        v = dc .* ua
+        lambda = _balanced_mixed_solve(factor,transpose(kaf)*v;transposed=true)
+        matrix_bar = zeros(promote_type(T,typeof(dc)),size(system.matrix))
+        matrix_bar[loaded,loaded] .= v*transpose(ua)
+        matrix_bar[loaded,free] .= v*transpose(uf)
+        matrix_bar[free,loaded] .= -lambda*transpose(ua)
+        matrix_bar[free,free] .= -lambda*transpose(uf)
+        system_bar = CRC.Tangent{typeof(system)}(;matrix=matrix_bar,node_dofs=CRC.NoTangent())
+        _,_,adj_bar,_,_ = assembly_back((system_bar,CRC.NoTangent()))
+        dadj = copy(adj_bar)
+        inactive = setdiff(eachindex(ids),active)
+        if !isempty(inactive)
+            primal = zeros(T,size(system.matrix,1));primal[loaded] .= ua;primal[free] .= uf
+            adjoint = zeros(promote_type(T,typeof(dc)),size(system.matrix,1))
+            adjoint[loaded] .= v;adjoint[free] .= -lambda
+            missing_ids = [e for e in inactive if isnothing(blocks[e])]
+            missing = isempty(missing_ids) ? () : tangent_transfer_data(sol[:,:,missing_ids],Tuple(beams[e] for e in missing_ids))
+            for e in inactive
+                slot = findfirst(==(e),missing_ids)
+                block = isnothing(slot) ? blocks[e] : missing[slot]
+                dadj[ids[e]] = _inactive_mixed_weight_gradient(view(sol,:,:,e),beams[e],block,ids[e],primal,adjoint)
+            end
+        end
+        return CRC.NoTangent(),CRC.ZeroTangent(),project_adj(dadj),CRC.ZeroTangent(),CRC.NoTangent()
+    end
+    value,mixed_stiffness_pullback
 end
 
 function CRC.rrule(::typeof(changenode),bn,nodes,nt)
