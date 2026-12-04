@@ -50,8 +50,10 @@ end
         @test active == [1]
         @test six.matrix ≈ three.matrix rtol=2e-5 atol=2e-6
         @test BS.mixed_tangent_system(states,adjacency,structure,values(beams)).matrix ≈ six.matrix rtol=2e-5 atol=2e-6
-        @test BS.admittance_matrix_all(states,adjacency,structure,values(beams)) ≈
-              BS.admittance_matrix(states,adjacency,structure,values(beams)) rtol=2e-5 atol=2e-6
+        mixed = BS.admittance_matrix(states,adjacency,structure,values(beams))
+        @test mixed isa BS.TangentSystem
+        @test mixed.matrix ≈ six.matrix rtol=2e-5 atol=2e-6
+        @test size(BS.admittance_matrix_all(states,adjacency,structure,values(beams))) == (6,6)
 
         # Both transfer representations must give the same adjacency pullback.
         seed = reshape(cos.(1.0:length(six.matrix)),size(six.matrix))

@@ -964,51 +964,19 @@ function CRC.rrule(str::GroundStructure,x::AbstractMatrix{T},beams::NamedTuple{b
 end 
 
 
-function CRC.rrule(::typeof(admittance_matrix),solfw::AbstractArray{T,N},adj,str,beams) where{T,N}
-    
-    idxs =getindices(size(adj,1))
-    lensol = length(beams)
-    prob_func = make_vjp_func(solfw,beams)
-    #dadj Gradient der Steifigkeitsmatrix berechnen  
-    ensprob2  =  EnsembleProblem(vjpprob;prob_func = prob_func,
-                                output_func = (bsol,i) ->  output_func_admittance(bsol,i,solfw),
-                                reduction = (u,data,I) -> reduction_func_admittance_!(u,data,idxs[I],solfw,adj,beams),
-                                u_init = [zeros(eltype(adj),3 .* size(adj)...),[]]
-                                )
-    sol = solve(ensprob2,str.Solver,
-                EnsembleThreads(),
-                reltol = 1e-6,abstol = 1e-6,
-                save_on = false,save_start=true,save_end = true,
-                trajectories = lensol
-                )
-
-    ad,d_out = sol.u
-    function admittance_back(ȳt)
-        ȳ = CRC.unthunk(ȳt)
-        
-        ∂adj = zeros(T,size(adj)...)
-        Δd = Matrix{eltype(adj)}(undef,3,3)
-        for (id,beam,d0,sol) in zip(idxs,beams,d_out,eachslice(solfw,dims = 3))
-            i_ = 3 * (id[1]-1)+1:3*id[1] 
-            j_ = 3 * (id[2]-1)+1:3*id[2]
-            x,y = (sol[3:4,2] .- sol[3:4,1]) .* beam.l
-
-            Δd .=  -(view(ȳ,j_,i_)' + view(ȳ,i_,j_)) 
-
-            scale = normvector(beam) .* [one(T) beam.l beam.l]#
-            # Pullback der Transformationen von d
-            fΔd =  copy(Δd[1, :]) 
-            Δd[1, :] .*= -one(T)
-            Δd[2, :] .-= y .* fΔd
-            Δd[3,:]  .-= x .* fΔd
-            Δd .+= (view(ȳ,i_,i_) + view(ȳ,j_,j_))
-            # Pullback der elementweisen Multiplikation mit d0
-            ∂adj[id] += sum(d0 .* transpose(Δd) .* scale)  
-        end
-        return NoTangent(),NoTangent(),∂adj,NoTangent(),NoTangent()
-    end 
-    ad,admittance_back
-end 
+# Match the mixed-system primal; only explicit adjacency dependence is propagated.
+function CRC.rrule(::typeof(admittance_matrix),sol::AbstractArray{T,3},adj,str,beams) where{T}
+    transfers = tangent_transfer_data(sol,str,beams)
+    result,back = CRC.rrule(assemble_tangent_system,sol,adj,beams,transfers)
+    system = first(result)
+    function admittance_pullback(cotangent)
+        dc = CRC.unthunk(cotangent)
+        dc isa CRC.AbstractZero && return (CRC.NoTangent(),CRC.ZeroTangent(),CRC.ZeroTangent(),CRC.NoTangent(),CRC.ZeroTangent())
+        _,_,dadj,_,_ = back((dc,CRC.NoTangent()))
+        (CRC.NoTangent(),CRC.ZeroTangent(),dadj,CRC.NoTangent(),CRC.ZeroTangent())
+    end
+    system,admittance_pullback
+end
 
 function CRC.rrule(::typeof(admittance_matrix_all),solfw::AbstractArray{T,N},adj::AbstractMatrix{A},str,beams) where{T,N,A<:Real}
     
@@ -1018,7 +986,7 @@ function CRC.rrule(::typeof(admittance_matrix_all),solfw::AbstractArray{T,N},adj
     #dadj Gradient der Steifigkeitsmatrix berechnen  
     # Keep every selected VJP block at its original edge index for the pullback.
     function cache_reduction!(result,data,indices)
-        reduction_func_admittance!(result[1],data,idxs[indices],solfw,adj,beams)
+        reduction_func_admittance!(result[1],data,indices,solfw,adj,beams)
         for (index,block) in zip(indices,data)
             result[2][index] = block
         end
@@ -1058,7 +1026,7 @@ function CRC.rrule(::typeof(admittance_matrix_all),solfw::AbstractArray{T,N},adj
             Δd[1, :] .*= -one(T)
             Δd[2, :] .-= y .* fΔd
             Δd[3,:]  .-= x .* fΔd
-            Δd .+= (view(ȳ,i_,i_) + view(ȳ,j_,j_))
+            Δd .+= (view(ȳ,i_,i_) + view(ȳ,j_,j_))
             # Pullback der elementweisen Multiplikation mit d0
             ∂adj[id] += sum(d0 .* transpose(Δd) .* scale)  
         end
@@ -1215,6 +1183,18 @@ function CRC.rrule(::typeof(effective_stiffness),k::AbstractMatrix{T}, dofs::Pai
     return dot(ua, reaction), stiffness_pullback
 end
 
+# Propagate compliance through the same stiffness solve and matrix pullback.
+function CRC.rrule(::typeof(effective_compliance),k::AbstractMatrix{T},dofs::Pair) where {T<:Real}
+    stiffness,back = CRC.rrule(effective_stiffness,k,dofs)
+    compliance = inv(stiffness)
+    function compliance_pullback(cotangent)
+        dc = CRC.unthunk(cotangent)
+        dc isa CRC.AbstractZero && return (CRC.NoTangent(),CRC.ZeroTangent(),CRC.NoTangent())
+        _,dk,ddofs = back(-dc * compliance^2)
+        (CRC.NoTangent(),dk,ddofs)
+    end
+    compliance,compliance_pullback
+end
 # Find an inactive beam's force increment and test whether its scalar contribution is unique.
 function _inactive_mixed_weight_gradient(sol,beam,block,index,primal,adjoint)
     i,j = Tuple(index)

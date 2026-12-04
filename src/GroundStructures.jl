@@ -48,7 +48,9 @@ end
 function reduction_func_admittance!(u,data,I,solfw,adj,beams)
     d = Matrix{eltype(solfw)}(undef,3,3)
     scale = Matrix{eltype(solfw)}(undef,3,3)
-    for (sol,id,d0,beam) in zip(eachslice(solfw,dims = 3),I,data,beams)
+    ids = getindices(size(adj,1))
+    for (d0,e) in zip(data,I)
+        id,beam,sol = ids[e],beams[e],view(solfw,:,:,e)
         isapprox(adj[id],0) && continue
         # @show force_scale = normvector(beam)
         # @show length_scale = [1 beam.l beam.l]
@@ -315,17 +317,6 @@ struct TangentCompatibilityError <: Exception
 end
 Base.showerror(io::IO,error::TangentCompatibilityError) = print(io,error.message)
 
-"""Coupled nodal-displacement and active-beam-force tangent equations.
-
-Rows and columns start with three DOFs per node (angle, x, y), followed by
-three starting-force unknowns per active beam. Exact zero weights remove a
-beam; at that topology change the adjacency derivative is not defined.
-"""
-struct TangentSystem{T,M<:AbstractMatrix{T}}
-    matrix::M
-    node_dofs::Int
-end
-
 """Collect each beam's end-position VJP in deterministic beam order."""
 function tangent_transfer_data(sol::AbstractArray{T,3},str,beams) where{T}
     all(beam -> beam isa Beam,beams) ||
@@ -341,43 +332,6 @@ function tangent_transfer_data(sol::AbstractArray{T,3},str,beams) where{T}
         reduction=store_transfer!,u_init=Vector{Matrix{T}}(undef,length(beams)))
     solve(problem,str.Solver,EnsembleThreads();save_on=false,save_start=true,save_end=true,
         reltol=1e-6,abstol=1e-6,trajectories=length(beams)).u
-end
-
-"""Build mixed tangent equations from force and position sensitivities."""
-function assemble_tangent_system(sol::AbstractArray{T,3},adj,beams,transfers) where{T}
-    n = size(adj,1)
-    size(adj,2) == n || throw(DimensionMismatch("adjacency must be square"))
-    ids = getindices(n)
-    length(ids) == length(beams) == size(sol,3) == length(transfers) ||
-        throw(DimensionMismatch("one state and beam per candidate edge are required"))
-    all(index -> isfinite(adj[index]) && zero(T) <= adj[index] <= one(T),ids) ||
-        throw(ArgumentError("adjacency weights must be finite and in [0,1]"))
-    active = findall(e -> !iszero(adj[ids[e]]),eachindex(ids))
-    nq = 3n
-    matrix = zeros(T,nq + 3length(active),nq + 3length(active))
-    for (slot,e) in enumerate(active)
-        i,j = Tuple(ids[e]) # lower-triangle entry: endpoint, startpoint
-        beam,block = beams[e],transfers[e]
-        scale = reshape(T[one(T),beam.l,beam.l],1,3)
-        compliance = transpose(reshape(normvector(beam),3,1) .* block[1:3,:] .* scale)
-        start_transfer = transpose(reshape(T[one(T),inv(beam.l),inv(beam.l)],3,1) .* block[4:6,:] .* scale)
-        endpoint = 3(i-1)+1:3i
-        startpoint = 3(j-1)+1:3j
-        forces = nq+3(slot-1)+1:nq+3slot
-        matrix[forces,endpoint] .+= I(3)
-        matrix[forces,startpoint] .-= start_transfer
-        matrix[forces,forces] .-= compliance
-        dx,dy = (sol[3:4,2,e] .- sol[3:4,1,e]) .* beam.l
-        _,fx,fy = scaleforce(beam,sol[[1,5,6],1,e])
-        geometric = T[0 -fy fx; 0 0 0; 0 0 0]
-        force_transfer = T[1 dy -dx; 0 1 0; 0 0 1]
-        weight = adj[ids[e]]
-        matrix[startpoint,forces] .-= weight .* I(3)
-        matrix[endpoint,forces] .+= weight .* force_transfer
-        matrix[endpoint,endpoint] .+= weight .* geometric
-        matrix[endpoint,startpoint] .-= weight .* geometric
-    end
-    TangentSystem(matrix,nq),active
 end
 
 """Assemble a constrained physical tangent system for Clamp/Branch graphs.
@@ -401,7 +355,7 @@ function admittance_matrix_all(sol::AbstractArray{T,N},adj,str,beams) where{T,N}
     ensprob2  =  EnsembleProblem(vjpprob;prob_func = prob_func,
                                 # The legacy global matrix uses force inputs and endpoint position seeds.
                                 output_func = (bsol,i) ->  (Array(bsol)[[1,5,6],2:4,2] ,false),
-                                reduction = (u,data,I) -> reduction_func_admittance!(u,data,idxs[I],sol,adj,beams),
+                                reduction = (u,data,I) -> reduction_func_admittance!(u,data,I,sol,adj,beams),
                                 u_init = zeros(eltype(adj),3 .* size(adj)...),
                                 )
     sol = solve(ensprob2,str.Solver,save_on = false,save_start = true,save_end = true,#save_idxs = ad,#[2,3,4,9,10,11,16,17,18,22,23,24],#
@@ -413,10 +367,6 @@ function admittance_matrix_all(sol::AbstractArray{T,N},adj,str,beams) where{T,N}
     return sol.u
 end 
 
-function reduction_func_admittance_!((u,data_out),data,I,solfw,adj,beams)
-    reduction_func_admittance!(u,data,I,solfw,adj,beams)
-    [u,append!(data_out,data)],false
-end 
 # DOFs use the per-node ordering (ϕ, x, y).
 # function _compliance_system(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
 function _stiffness_system(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
@@ -448,16 +398,11 @@ end
 """
     effective_stiffness(k, fixed => loaded)
 
-Return k[free, free], with unit loads at the selected global
-DOFs and zero incremental displacement at fixed DOFs. All other free DOFs
-equilibrate without applied incremental loads. The free block is regularized
-by adding `eps(T)` to its diagonal. This is a numerical convention, not proof
-that the unregularized physical system is stable or nonsingular.
-
-For one loaded DOF this is its directional compliance (rotation DOFs carry
-unit moments). Multiple loaded DOFs define a simultaneous unit-load pattern,
-not separate compliances; mixed translation/rotation requires consistent
-physical scaling.
+Return the reaction conjugate to a prescribed unit displacement at the
+selected DOFs, with fixed DOFs held at zero and other DOFs equilibrated.
+No diagonal regularization is applied. Multiple loaded DOFs define a
+simultaneous unit-displacement pattern; mixed rotation and translation
+require a consistent choice of physical scaling.
 """
 function effective_stiffness(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
     kff, kfa, kaa, kaf,loaded,free = _stiffness_system(k, dofs)
@@ -469,10 +414,10 @@ function effective_stiffness(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
 end
 
 """
-    effective_stiffness(k, fixed => loaded)
+    effective_compliance(k, fixed => loaded)
 
-Reciprocal of effective_compliance. For one loaded DOF this is the effective
-tangent stiffness with the remaining free DOFs relaxed. For several loaded
+Reciprocal of effective_stiffness. For one loaded DOF this is the effective
+tangent compliance with the remaining free DOFs relaxed. For several loaded
 DOFs it refers to the generalized displacement conjugate to their load pattern.
 This corrects the historical behavior, which returned compliance.
 """
@@ -480,6 +425,11 @@ function effective_compliance(k::AbstractMatrix{T}, dofs::Pair) where {T<:Real}
     stiffness = effective_stiffness(k, dofs)
     return inv(stiffness)
 end
+
+"""Evaluate a mixed tangent system using the same prescribed DOFs."""
+effective_stiffness(system::TangentSystem,dofs::Pair) = effective_stiffness(system.matrix,dofs)
+effective_compliance(system::TangentSystem,dofs::Pair) = effective_compliance(system.matrix,dofs)
+
 
 """Compute mixed stiffness while integrating transfers only for active edges.
 
