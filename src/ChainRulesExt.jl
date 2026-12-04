@@ -369,10 +369,10 @@ end
 
 force_bound_back(ȳ,∂y,y,beams,idxs,∂beams,::B) where{T,B<:Boundary{T}} = force_bound_back(ȳ,∂y,y,beams,idxs,∂beams)
 
-# External Branch forces enter the unweighted nodal balance with a minus sign.
+"""Backpropagate Branch force equilibrium using the physical beam ends."""
 function force_bound_back(ȳ,∂y,y,beams,idxs,∂beams,node::Branch)
-    ∂beams,_ = force_bound_back(ȳ,∂y,y,beams,idxs,∂beams)
-    _,dnode = force_sum_cotangent(node,ȳ,nothing)
+    ∂beams,_ = force_bound_back(ȳ,∂y,y,beams,force_equilibrium_sides(node,idxs),∂beams)
+    dnode = Tangent{typeof(node)}(;mz=-ȳ[1],fx=-ȳ[2],fy=-ȳ[3])
     ∂beams,dnode
 end
 
@@ -420,6 +420,7 @@ function reduceforceat_weighted_back!(ȳ,∂y,∂factors,y,factors,beamidxs,nod
                                       ∂beams=CRC.zero_tangent(beams)) where{names,Types,Bo,BT<:NamedTuple{names,Types}}
     tmp = weighted_force_sum(node,beams,y,factors,beamidxs)
     force_ȳ,dnode = force_sum_cotangent(node,ȳ,tmp)
+    beamidxs = force_equilibrium_sides(node,beamidxs)
     for beam in beamidxs[1]
         values = y[[1,5,6],1,beam]
         force,force_back = CRC.rrule(scaleforce,beams[beam],values)
