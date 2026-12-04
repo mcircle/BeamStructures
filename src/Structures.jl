@@ -158,8 +158,8 @@ scaleforce(beam,y) =  y ./normvector(beam)
 
 function reduceforceat(node::Boundary,Beams::NamedTuple,y::AbstractArray{T,3},beamsidxs) where{T}
     # scale the forces according to the beamdimensions and add them up
-    solp = reduce((init,beampos)->init .+ scaleforce(Beams[beampos],y[[1,5,6],2,beampos]),beamsidxs[1];init = .-node[[6,4,5]])
-    solm = reduce((init,beampos)->init .- scaleforce(Beams[beampos],y[[1,5,6],1,beampos]),beamsidxs[2];init = solp ) 
+    solp = reduce((init,beampos)->init .- scaleforce(Beams[beampos],y[[1,5,6],1,beampos]),beamsidxs[1];init = .-node[[6,4,5]])
+    solm = reduce((init,beampos)->init .+ scaleforce(Beams[beampos],y[[1,5,6],2,beampos]),beamsidxs[2];init = solp )
     return solm 
 end 
 
@@ -168,25 +168,25 @@ function reduceforceat!(res,node::Boundary,Beams::NamedTuple,y::AbstractArray{T,
     # y solution of integration 
     res .-= node[[6,4,5]]
     for b in beamsidxs[1]
-        res .+= scaleforce(Beams[b],y[[1,5,6],2,b])
+        res .-= scaleforce(Beams[b],y[[1,5,6],1,b])
     end 
     for b in beamsidxs[2]
-        res .-= scaleforce(Beams[b],y[[1,5,6],1,b])
+        res .+= scaleforce(Beams[b],y[[1,5,6],2,b])
     end
     return nothing 
 end 
 
 function reduceforceat!(res,node::LinearSlider{TN},Beams::NamedTuple,y::AbstractArray{T,3},beamsidxs) where{T,TN}
-    tmp = node[[6,4,5]]
+    tmp = similar(res); tmp .= node[[6,4,5]]
     # force angle is equal to slider angle, sum of force magnitude equal to zero, force amplitude perpendicular to slider direction not important
     # res[1] = sum of moments
     # res[2] = sum of amplitude forces  
     # res[3] =  direction of sum of forces should be perpendicular to slider direction
     for b in beamsidxs[1]
-        tmp .+= scaleforce(Beams[b],y[[1,5,6],2,b])
+        tmp .-= scaleforce(Beams[b],y[[1,5,6],1,b])
     end 
     for b in beamsidxs[2]
-        tmp .-= scaleforce(Beams[b],y[[1,5,6],1,b])
+        tmp .+= scaleforce(Beams[b],y[[1,5,6],2,b])
     end
     
     res[1] = tmp[1]
