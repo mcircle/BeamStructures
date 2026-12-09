@@ -1,7 +1,7 @@
 name = "BeamStructures"
 uuid = "44f7160b-5d2f-475a-9a6c-c0abac920fd9"
 version = "0.1.81"
-authors = ["MCircle <marten.zirkel@tu-ilmenau.com>"]
+authors = ["MCircle <marten.zirkel@gmail.com>"]
 
 [deps]
 BSplineKit = "093aae92-e908-43d7-9660-e50ee39d5a0a"

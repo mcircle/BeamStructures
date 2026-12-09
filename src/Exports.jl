@@ -255,7 +255,7 @@ using BSplineKit, StaticArrays, LinearAlgebra
 """Load Gmsh only when a STEP-export helper is actually invoked."""
 function _gmsh()
     isdefined(@__MODULE__, :Gmsh) || @eval import Gmsh
-    Gmsh.gmsh
+    Base.invokelatest(() -> Gmsh.gmsh)
 end
 
 
@@ -367,31 +367,42 @@ end
 # 6. Alle Balken → fuse → STEP
 # ─────────────────────────────────────────────────────────
 
-function export_structure_step(str, beams, nodes;
+include("StepLayers.jl")
+
+"""Export separate stress-free beam solids and STEP face layers keyed by node number."""
+function export_structure_step(str::Structure, beams, nodes;
                                 filename="structure",
-                                nstations=50)
+                                nstations=50, connection_layers=true)
     gmsh = _gmsh()
+    Base.invokelatest(export_structure_step, gmsh, str, beams, nodes;
+                      filename, nstations, connection_layers)
+end
+
+function export_structure_step(gmsh, str::Structure, beams, nodes;
+                               filename, nstations, connection_layers)
     inits = zeros(Float32,beams,nodes)
     sol = str(inits, beams, nodes, true)  # EnsembleSolution
 
+    edges = [(index[2], index[1]) for index in findall(x -> !isapprox(x, 0), LowerTriangular(str.AdjMat))]
+    path = abspath("$(filename).step")
     gmsh.isInitialized() == 1 || gmsh.initialize()
-    gmsh.model.add(filename)
-
-    solid_tags = Tuple{Int32,Int32}[]
-
-    for idx in eachindex(sol.u)
-        cl, dcl = fit_centerline(sol.u[idx], beams[idx])
-        st = add_beam_solid!(cl, dcl, beams[idx]; nstations=nstations,meshsize = 0.0)
-        push!(solid_tags, st)
+    try
+        gmsh.model.add(basename(filename))
+        caps = map(eachindex(sol.u)) do idx
+            cl, dcl = fit_centerline(sol.u[idx], beams[idx])
+            add_beam_solid!(cl, dcl, beams[idx]; nstations)
+            step_connection_caps(cl, dcl, beams[idx], edges[idx])
+        end
+        gmsh.model.occ.synchronize()
+        mktempdir(dirname(path)) do tmp
+            staged = joinpath(tmp, basename(path))
+            gmsh.write(staged)
+            connection_layers && write_step_connection_layers(staged, caps)
+            mv(staged, path; force=true)
+        end
+    finally
+        gmsh.finalize()
     end
-
-    # if length(solid_tags) > 1
-    #     gmsh.model.occ.fuse(solid_tags[1:1], solid_tags[2:end])
-    # end
-
-    gmsh.model.occ.synchronize()
-    gmsh.write("$(filename).step")
-    gmsh.finalize()
-    # @info "Exportiert: $(filename).step"
+    return path
 end
 
